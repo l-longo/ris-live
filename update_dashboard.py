@@ -38,7 +38,7 @@ REDDIT_DIR = os.environ.get('RIS_REDDIT_DIR', os.path.join(HOME_DESK, 'subreddit
 REPLICATION_DIR = os.environ.get('RIS_REPLICATION_DIR', os.path.join(HOME_DESK, 'reddit_pulse_replication'))
 TOKEN_FILE = os.environ.get('GPTJRC_TOKEN_FILE', os.path.join(HOME_DESK, 'live_project', 'tokens', 'token-key.jwt'))
 JRC_BASE_URL = 'https://api-gpt.jrc.ec.europa.eu/v1'
-MODEL = 'llama-3.3-70b-instruct'
+MODEL = os.environ.get('RIS_LLM_MODEL', 'gpt-oss-120b')         # Llama-3.3-70B until Nov 2026, see below
 MOCK = os.environ.get('MOCK_LLM', '0') == '1'
 PUSH = os.environ.get('PUSH', '0') == '1'
 MAX_CALLS = int(os.environ.get('MAX_CALLS', '1000000'))
@@ -93,6 +93,43 @@ SIG_PROMPT = ("You are a linguistic interpreter and want to predict the future i
               "(if the sentence is neutral or does not signal a particular direction on inflation). "
               "Print only the results of the signal, do not summarize the sentence nor give any reason on your choice. "
               "Even if more sentences or paragraphs are provided to you, you only have to print one signal that can be UP, DOWN or NEUTRAL.")
+
+
+# Llama-3.3-70B was withdrawn from GPT@JRC in November 2026: posts not labelled yet
+# go to RIS_LLM_MODEL (gpt-oss-120b), checked on the gold set and on Llama's own
+# labels (validate_new_llm.py). Cached labels keep the model that produced them.
+LLAMA_MODEL = 'llama-3.3-70b-instruct'
+_THINK = re.compile(r'<think>.*?</think>', re.S | re.I)
+
+
+def llm_text(messages, temperature):
+    resp = client.chat.completions.create(model=MODEL, temperature=temperature, messages=messages)
+    txt = _THINK.sub('', resp.choices[0].message.content or '')
+    return txt.split('</think>')[-1].strip()
+
+
+def llm_signal(prompt, temperature):
+    """prompt: function text -> prompt. gpt-oss sometimes asks for the document when a short
+    one sits inside the prompt: one more call with the document in quotes."""
+    def call(text):
+        return llm_text([{'role': 'user', 'content': prompt(text)}], temperature)
+    return call
+
+
+def has_label(raw):
+    return re.search(r'\b(UP|DOWN|NEUTRAL)\b', raw.upper()) is not None
+
+
+def model_note(*label_tables):
+    """Which model labelled the live posts, for the page footer."""
+    t = pd.concat([x[['labeled_at'] + (['model'] if 'model' in x else [])] for x in label_tables], ignore_index=True)
+    if 'model' not in t:
+        t['model'] = LLAMA_MODEL
+    t['model'] = t['model'].fillna(LLAMA_MODEL)
+    old = t.loc[t['model'] == LLAMA_MODEL, 'labeled_at'].dropna()
+    if (t['model'] != LLAMA_MODEL).any() and len(old):
+        return f'{LLAMA_MODEL} for posts labelled until {str(old.max())[:10]} (then withdrawn from GPT@JRC), {MODEL} for later posts'
+    return MODEL if (t['model'] != LLAMA_MODEL).any() else LLAMA_MODEL
 
 t0 = time.time()
 print(f'[{datetime.now():%Y-%m-%d %H:%M:%S}] RIS live update (mock={MOCK})')
@@ -154,9 +191,7 @@ for row in todo.itertuples(index=False):
         rl = 0
         for attempt in range(8):
             try:
-                resp = client.chat.completions.create(model=MODEL, temperature=0.0,
-                                                      messages=[{'role': 'system', 'content': GEO_PROMPT}, {'role': 'user', 'content': title}])
-                raw = resp.choices[0].message.content or ''
+                raw = llm_text([{'role': 'system', 'content': GEO_PROMPT}, {'role': 'user', 'content': title}], 0.0)
                 break
             except Exception as e:
                 is_429 = '429' in str(e) or 'RateLimit' in type(e).__name__
@@ -171,7 +206,7 @@ for row in todo.itertuples(index=False):
     lab = 'non-US' if r_.startswith('non') else ('US' if re.match(r'^(us|u\.s\.?|usa)\b', r_) else ('other' if r_.startswith('other') else None))
     if lab is not None:
         new_rows.append({'id': row.id, 'subreddit': row.subreddit, 'geo': lab, 'raw': raw.strip()[:40],
-                         'labeled_at': datetime.now(timezone.utc).isoformat(timespec='seconds')})
+                         'labeled_at': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'model': MODEL})
     if new_rows and len(new_rows) % CHECKPOINT_EVERY == 0:
         pd.concat([geo, pd.DataFrame(new_rows)], ignore_index=True).to_csv(GEO_FILE, index=False)
         print(f'  geo {len(new_rows)}/{len(todo)}  ({time.time() - t0:.0f}s)')
@@ -212,9 +247,9 @@ for row in todo.itertuples(index=False):
         rl = 0
         for attempt in range(8):
             try:
-                resp = client.chat.completions.create(model=MODEL, temperature=0.0,
-                                                      messages=[{'role': 'user', 'content': SIG_PROMPT.format(text=text)}])
-                raw = resp.choices[0].message.content or ''
+                raw = llm_signal(lambda x: SIG_PROMPT.format(text=x), 0.0)(text)
+                if not has_label(raw):
+                    raw = llm_signal(lambda x: SIG_PROMPT.format(text=x), 0.0)('"' + text + '"')
                 break
             except Exception as e:
                 if 'BadRequest' in type(e).__name__:                          # e.g. content filter: record, do not retry
@@ -229,7 +264,7 @@ for row in todo.itertuples(index=False):
             print('  GPT@JRC not responding - stopping (progress saved)'); stop_all = True; break
     m = re.search(r'\b(UP|DOWN|NEUTRAL)\b', raw.upper())
     new_rows.append({'id': row.id, 'kind': row.kind, 'subreddit': row.subreddit, 'label': m.group(1) if m else 'UNPARSED',
-                     'raw': raw.strip()[:40], 'labeled_at': datetime.now(timezone.utc).isoformat(timespec='seconds')})
+                     'raw': raw.strip()[:40], 'labeled_at': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'model': MODEL})
     if len(new_rows) % CHECKPOINT_EVERY == 0:
         pd.concat([sig, pd.DataFrame(new_rows)], ignore_index=True).to_csv(SIG_FILE, index=False)
         print(f'  signal {len(new_rows)}/{len(todo)}  ({time.time() - t0:.0f}s)')
@@ -295,9 +330,9 @@ if missing_days and os.path.exists(FACTIVA_FILE):
             rl = 0
             for attempt in range(8):
                 try:
-                    resp = client.chat.completions.create(model=MODEL, temperature=0.0,
-                                                          messages=[{'role': 'user', 'content': SIG_PROMPT.format(text=row.title)}])
-                    raw = resp.choices[0].message.content or ''
+                    raw = llm_signal(lambda x: SIG_PROMPT.format(text=x), 0.0)(row.title)
+                    if not has_label(raw):
+                        raw = llm_signal(lambda x: SIG_PROMPT.format(text=x), 0.0)('"' + row.title + '"')
                     break
                 except Exception as e:
                     if 'BadRequest' in type(e).__name__:
@@ -312,7 +347,7 @@ if missing_days and os.path.exists(FACTIVA_FILE):
                 print('  GPT@JRC not responding - stopping (progress saved)'); stop_all = True; break
         m = re.search(r'\b(UP|DOWN|NEUTRAL)\b', raw.upper())
         new_rows.append({'an': row.an, 'date': row.date.strftime('%Y-%m-%d'), 'label': m.group(1) if m else 'UNPARSED',
-                         'raw': raw.strip()[:40], 'labeled_at': datetime.now(timezone.utc).isoformat(timespec='seconds')})
+                         'raw': raw.strip()[:40], 'labeled_at': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'model': MODEL})
     fsig = pd.concat([fsig, pd.DataFrame(new_rows)], ignore_index=True)
     fsig.to_csv(FACTIVA_SIG_FILE, index=False)
     flab = fac.merge(fsig[['an', 'label']], on='an', how='inner')
@@ -504,7 +539,7 @@ rd = lambda x: [None if pd.isna(v) else round(float(v), 3) for v in x]
 gap_months = sorted({d.strftime('%Y-%m') for d in still_missing})
 factiva_months = sorted({d.strftime('%Y-%m') for d in factiva_days})
 out = {
-    'meta': {'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'mock': MOCK, 'model': MODEL,
+    'meta': {'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'mock': MOCK, 'model': model_note(sig),
              'live_start': LIVE_START.strftime('%Y-%m'), 'data_through': str(last_day.date()),
              'reddit_through': data_through, 'gap_months': gap_months,
              'factiva_days': len(factiva_days), 'factiva_months': factiva_months, 'macro_source': macro_source,
